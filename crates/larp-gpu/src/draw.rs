@@ -363,6 +363,44 @@ fn every_rebound_stride_table_lives_until_the_list_is_released() {
     }
 }
 
+/// What the roots of a bind stood on ([`fast_bind`]): the host list's
+/// recording and its refreshes (`HostList::refresh_key`), the answers of
+/// the host copies' tables (`crate::shadow::answers`) and the frame.
+type BindEpoch = (u64, u64, u64, u64);
+
+/// A host list's recording and refreshes, and the heaps bound
+/// ([`State::heap_tables`]).
+type HeapTableKey = (u64, u64, [usize; 2]);
+
+/// A [`HeapTableKey`] and the table's GPU address it found (0: none).
+type HeapTable = (HeapTableKey, u64);
+
+/// A root UAV a bind bound ([`State::cached_uavs`]): its root slot and
+/// parameter, and the copy, address and bytes it showed (none: a null
+/// view).
+struct CachedUav {
+    slot: u8,
+    param: u32,
+    shadow: Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+}
+
+/// Whether a bind leaves the root views the title has not set since the
+/// last bind of the same pipeline as that bind left them
+/// (`LARP_FAST_BIND=1`; off by default). Without, every bind finds each
+/// root view's host copy again, asks its refresh and sets it. With it, a
+/// bind point keeps a bit per root slot the title set since its last bind
+/// that ran to the end, and what that bind stood on ([`BindEpoch`]). While
+/// all of them and the pipeline stand, a root view whose bit is clear is
+/// left as it is: its copy, its refresh and its argument are those of the
+/// bind before (a root UAV still declares what its shader writes,
+/// [`CachedUav`]). A root signature or heaps set, a new host list, the
+/// list's tables given back and the switch's value at the first bind mark
+/// every root again.
+pub(crate) fn fast_bind() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("LARP_FAST_BIND").is_some_and(|v| v != "0"))
+}
+
 /// What one title list has set, and what its host list was last given.
 #[derive(Default)]
 pub(crate) struct State {
@@ -446,10 +484,23 @@ pub(crate) struct State {
     /// The root arguments the host list has under those root signatures.
     sent: Sent,
     host_heaps: [usize; 2],
-    /// The host list ([`HostList::id`]) and the view heap's table (its GPU
-    /// address) that [`State::heap_buffers`] and [`State::view_shifts`] last
-    /// asked the list about: a bind of the same takes no lock of the list's.
-    heap_tables: [(u64, u64); 2],
+    /// The list's recording and refreshes, and the heaps bound, that
+    /// [`State::heap_buffers`] ([0]) and [`State::view_shifts`] ([1]) last
+    /// found a table for: a bind of the same takes no lock of the list's.
+    heap_tables: [HeapTable; 2],
+    /// Per bind point (graphics, compute): bit `slot` is set when the title
+    /// set root slot `slot` since the last bind that ran to the end
+    /// ([`fast_bind`]).
+    dirty_roots: [u64; 2],
+    /// Per bind point: what the roots' resolution stood on at the start of
+    /// the last bind that ran to the end ([`BindEpoch`]).
+    last_bind_epoch: [BindEpoch; 2],
+    /// Per bind point: the host pipeline of that bind.
+    last_bind_pso: [usize; 2],
+    /// Per bind point: the root UAVs that bind bound, with the copy each
+    /// showed, so one left as it is still declares what its shader writes
+    /// ([`CachedUav`]).
+    cached_uavs: [Vec<CachedUav>; 2],
     /// The dynamic slots the list holds: title heap, first, count; given
     /// back when the list has run, is reset or released.
     dynamic: Vec<(usize, u32, u32)>,
@@ -992,6 +1043,7 @@ impl State {
     /// shortcut: a list the title runs a second time without a reset then
     /// reads slots others may have taken (logged once).
     pub(crate) fn tables_done(&mut self) {
+        self.invalidate_roots();
         self.memo.clear();
         self.input_vertex = None;
         self.input_index = None;
@@ -2001,6 +2053,9 @@ pub(crate) fn input_report(frames: f64) {
 /// Passes over the view heap's buffer views for shaders that pick them by
 /// index ([`State::heap_buffers`]), and the microseconds they took.
 pub(crate) static HEAP_BUFFER_PASSES: AtomicU64 = AtomicU64::new(0);
+/// Since the last frame-rate line: [`State::heap_tables`] lookups that found
+/// the table, and those that did not.
+pub(crate) static HEAP_TABLE_LOOKS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 pub(crate) static HEAP_BUFFER_MICROS: AtomicU64 = AtomicU64::new(0);
 /// Buffer views the pass looked at, and the host copies it refreshed.
 pub(crate) static HEAP_PASS_VIEWS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
@@ -2697,6 +2752,30 @@ impl State {
         self.pipeline = pipeline as usize;
     }
 
+    /// Every root of both bind points is bound in full at their next binds
+    /// ([`fast_bind`]).
+    fn invalidate_roots(&mut self) {
+        self.invalidate_roots_bp(0);
+        self.invalidate_roots_bp(1);
+    }
+
+    /// Every root of bind point `bp` (0 graphics, 1 compute) is bound in full
+    /// at its next bind ([`fast_bind`]).
+    fn invalidate_roots_bp(&mut self, bp: usize) {
+        self.dirty_roots[bp] = !0;
+        self.last_bind_epoch[bp] = (0, 0, 0, 0);
+        self.last_bind_pso[bp] = 0;
+        self.cached_uavs[bp].clear();
+    }
+
+    /// The title set root slot `slot` of a bind point ([`fast_bind`]).
+    #[inline]
+    fn mark_root_dirty(&mut self, compute: bool, slot: u32) {
+        if slot < 64 {
+            self.dirty_roots[usize::from(compute)] |= 1u64 << slot;
+        }
+    }
+
     /// What dropping it and taking `State::default()` did, keeping the
     /// containers' capacity (`crate::host::Reuse`): the dynamic slots given
     /// back first, as [`Drop`] does, then each field in the order of its
@@ -2744,6 +2823,10 @@ impl State {
             sent: _,
             host_heaps,
             heap_tables,
+            dirty_roots,
+            last_bind_epoch,
+            last_bind_pso,
+            cached_uavs,
             dynamic,
             held,
             live,
@@ -2818,7 +2901,13 @@ impl State {
         *host_pipeline = 0;
         *host_roots = [0; 2];
         *host_heaps = [0; 2];
-        *heap_tables = [(0, 0); 2];
+        *heap_tables = [HeapTable::default(); 2];
+        *dirty_roots = [0; 2];
+        *last_bind_epoch = [(0, 0, 0, 0); 2];
+        *last_bind_pso = [0; 2];
+        for uavs in cached_uavs.iter_mut() {
+            uavs.clear();
+        }
         dynamic.reuse();
         held.reuse();
         live.end();
@@ -3074,6 +3163,7 @@ impl State {
 
     pub(crate) fn set_heaps(&mut self, heaps: &[This]) {
         self.heaps = [0; 2];
+        self.heap_tables = [HeapTable::default(); 2];
         for &h in heaps {
             if !h.is_null() {
                 let samplers = crate::descriptor::heap(h).samplers();
@@ -3126,6 +3216,7 @@ impl State {
 
     pub(crate) fn set_view(&mut self, compute: bool, slot: u32, address: u64, size: u64) {
         set(self.roots(compute), slot, Root::View(address, size));
+        self.mark_root_dirty(compute, slot);
     }
 
     pub(crate) fn set_constants(&mut self, compute: bool, slot: u32, values: &[u32], offset: u32) {
@@ -3810,6 +3901,9 @@ impl State {
     /// could not be given a view.
     pub(crate) fn bind(&mut self, list: &HostList, p: &HostPipeline, compute: bool) -> bool {
         let _zone = larp_tracy::zone_fine!("draw: bind (pipeline, roots, tables)");
+        // One reading of the switch for the whole bind (`LARP_FAST_BIND`;
+        // off by default).
+        let fast_bind = fast_bind();
         // The pass that gave a depth plane what shaders wrote to its twin
         // (`HostList::twin_out`) left the list with state of its own.
         if list.pass_state_left() {
@@ -3849,7 +3943,9 @@ impl State {
             unsafe { l.SetDescriptorHeaps(&heaps[..count]) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
+            self.invalidate_roots();
         }
+        let bp = usize::from(compute);
         let root = p.root.as_raw() as usize;
         if self.host_roots[usize::from(compute)] != root {
             // SAFETY: an open list and a live root signature.
@@ -3861,6 +3957,7 @@ impl State {
                 }
             }
             self.host_roots[usize::from(compute)] = root;
+            self.invalidate_roots_bp(bp);
             self.sent.begin(compute);
             let list_id = list.id();
             if self.kept_list != list_id {
@@ -3891,6 +3988,22 @@ impl State {
             // The title may release the pipeline before it submits the list.
             self.keep_unk(list, self.host_pipeline, p.pso_unk.as_ref());
         }
+        // What the roots stand on, sampled before any is resolved: a change
+        // while they are (a copy made) leaves the next bind's roots dirty.
+        let pso_raw = self.host_pipeline;
+        let epoch: BindEpoch = if fast_bind {
+            let (id, refreshes) = list.refresh_key();
+            (id, refreshes, crate::shadow::answers(), crate::frame::current())
+        } else {
+            (0, 0, 0, 0)
+        };
+        if !fast_bind || self.last_bind_pso[bp] != pso_raw || self.last_bind_epoch[bp] != epoch {
+            self.dirty_roots[bp] = !0;
+            self.cached_uavs[bp].clear();
+        }
+        let dirty_mask = self.dirty_roots[bp];
+        // The roots to bind in full again at the next bind whatever it finds.
+        let mut keep_dirty: u64 = 0;
         // Hoist per-draw invariant view-heap and live-serial setup once across
         // all stages (VS/MS + PS) instead of repeating it 2–3× per draw.
         let list_ctx = if p.stages.iter().any(|s| s.plan.lists) {
@@ -4091,6 +4204,11 @@ impl State {
                         }
                         continue;
                     }
+                    // Not set by the title since a bind that stands: as that
+                    // bind left it ([`fast_bind`]).
+                    if fast_bind && slot < 64 && dirty_mask & (1u64 << slot) == 0 {
+                        continue;
+                    }
                     let Some(&Root::View(address, size)) = self.roots_ref(compute).get(usize::from(slot))
                     else {
                         once!(slot, "root view: a shader reads one the title did not set");
@@ -4105,6 +4223,10 @@ impl State {
                         crate::nullviews::clear();
                         // The shader adds the bytes a raw view begins early by.
                         let gpu = self.root_srv(list, address, size, plan.biased(slot));
+                        if gpu.is_none() {
+                            // Nothing bound: looked at again next time.
+                            keep_dirty |= 1u64 << slot;
+                        }
                         if !root_srv_at(&mut self.sent, list, gpu, param, compute) {
                             return false;
                         }
@@ -4120,6 +4242,8 @@ impl State {
                         .map(|(_, gpu)| gpu)
                         .filter(|gpu| gpu % 256 == 0);
                     let Some(gpu) = block.or_else(|| root_view(list, &mut self.memo, address, size)) else {
+                        // Nothing bound: looked at again next time.
+                        keep_dirty |= 1u64 << slot;
                         continue;
                     };
                     // SAFETY: an open list; the address is in live memory.
@@ -4166,14 +4290,39 @@ impl State {
                         None
                     }
                 };
+                // Not set by the title since a bind that stands: as that
+                // bind left it, its shader's writes declared again
+                // ([`fast_bind`]).
+                if fast_bind
+                    && slot < 64
+                    && dirty_mask & (1u64 << slot) == 0
+                    && let Some(kept) = self.cached_uavs[bp].iter().find(|c| c.slot == slot && c.param == param)
+                {
+                    if writes && let Some((s, a, len)) = &kept.shadow {
+                        s.gpu_writes(list, *a, *len);
+                    }
+                    continue;
+                }
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::clear();
-                if !self.root_uav(list, address, param, compute, writes) {
+                let Some(bound_uav) = self.root_uav(list, address, param, compute, writes) else {
                     return false;
+                };
+                if fast_bind && slot < 64 {
+                    if let Some(kept) = self.cached_uavs[bp].iter_mut().find(|c| c.slot == slot && c.param == param) {
+                        kept.shadow = bound_uav;
+                    } else {
+                        self.cached_uavs[bp].push(CachedUav { slot, param, shadow: bound_uav });
+                    }
                 }
                 #[cfg(feature = "diagnostics")]
                 crate::nullviews::root_made(stage.shader.stage, &stage.shader.hash);
             }
+        }
+        if fast_bind {
+            self.last_bind_epoch[bp] = epoch;
+            self.last_bind_pso[bp] = pso_raw;
+            self.dirty_roots[bp] = keep_dirty;
         }
         #[cfg(feature = "diagnostics")]
         if CAST_USE.with_borrow(|c| c.both) {
@@ -4186,11 +4335,20 @@ impl State {
     /// host copy from `address` on, as a one-view table (a null view
     /// without an address, without a host copy shaders can write, or at an
     /// address not on 16 bytes). With `writes`, what the shader stored is copied
-    /// back into title memory when the list has run. False if the draw
-    /// must be dropped.
+    /// back into title memory when the list has run. `None` if the draw
+    /// must be dropped; else the copy, address and bytes bound (none: a
+    /// null view), for a later bind that leaves the root as it is
+    /// ([`CachedUav`]).
     /// shortcut: a root view has no size: the view, the refresh and the
     /// copy back cover all that is left of the title's buffer.
-    fn root_uav(&mut self, list: &HostList, address: Option<u64>, param: u32, compute: bool, writes: bool) -> bool {
+    fn root_uav(
+        &mut self,
+        list: &HostList,
+        address: Option<u64>,
+        param: u32,
+        compute: bool,
+        writes: bool,
+    ) -> Option<Option<(std::sync::Arc<crate::shadow::Shadow>, u64, u64)>> {
         const UNORDERED: i32 = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0;
         let memo = &mut self.memo;
         let mut find = |a: u64| {
@@ -4210,6 +4368,7 @@ impl State {
             if writes {
                 s.gpu_writes(list, a, len);
             }
+            (s.clone(), a, len)
         };
         let heap = match self.heaps[0] {
             0 => None,
@@ -4217,7 +4376,7 @@ impl State {
         };
         let Some((heap, host)) = heap.and_then(|h| Some((h, h.host()?))) else {
             once!("draw: dropped, a root UAV without a bound view heap");
-            return false;
+            return None;
         };
         let key = (std::ptr::from_ref(heap) as usize, address.unwrap_or(0), 0);
         let (index, shadow) = match self.root_uav_slots.get(&key) {
@@ -4225,7 +4384,7 @@ impl State {
             None => {
                 let shadow = address.and_then(|a| find(a).map(|s| (a, s)));
                 let Some(index) = host.dynamic(1) else {
-                    return false;
+                    return None;
                 };
                 #[cfg(feature = "diagnostics")]
                 crate::descriptor::host::drawstat::add(crate::descriptor::host::drawstat::SLOTS_ROOT_UAVS, 1);
@@ -4253,13 +4412,11 @@ impl State {
                 (index, shadow)
             }
         };
-        if let Some((a, s)) = &shadow {
-            ready(*a, s);
-        }
+        let bound = shadow.as_ref().map(|(a, s)| ready(*a, s));
         let handle = host.gpu_handle(index);
         // SAFETY: an open list; the slot is in the bound view heap.
         unsafe { self.sent.set(list, compute, param, Arg::Table, handle.ptr) };
-        true
+        Some(bound)
     }
 
     /// The host address a root SRV at `address` is bound at
@@ -4321,11 +4478,30 @@ impl State {
         }
     }
 
+    /// The table [`State::heap_buffers`] ([0]) or [`State::view_shifts`]
+    /// ([1]) last gave for `list`'s recording with the heaps bound now:
+    /// `Ok`, the table's address; `Err`, the key to note it under once it is
+    /// looked up.
+    fn heap_table(&self, which: usize, list: &HostList) -> Result<u64, HeapTableKey> {
+        let key = (list.id(), list.refresh_key().1, self.heaps);
+        let (held, gpu) = self.heap_tables[which];
+        if held == key && gpu != 0 {
+            HEAP_TABLE_LOOKS[0].fetch_add(1, Ordering::Relaxed);
+            return Ok(gpu);
+        }
+        HEAP_TABLE_LOOKS[1].fetch_add(1, Ordering::Relaxed);
+        Err(key)
+    }
+
     /// For a shader that reads buffers through descriptors from tables or
     /// the view heap: the GPU address of the bound view heap's table of raw
     /// view shifts by host slot (`larp_shader::emit::SLOT_SHIFTS`), held
     /// by `list`.
     fn view_shifts(&mut self, list: &HostList) -> Option<u64> {
+        let key = match self.heap_table(1, list) {
+            Ok(gpu) => return Some(gpu),
+            Err(key) => key,
+        };
         let heap = self
             .heaps
             .iter()
@@ -4334,11 +4510,7 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.shifts_gpu()?;
-        let asked = (list.id(), gpu);
-        if self.heap_tables[1] == asked {
-            return Some(gpu);
-        }
-        self.heap_tables[1] = asked;
+        self.heap_tables[1] = (key, gpu);
         // The list may outlive the title's heap object, which owns the table.
         if let Some(buffer) = host.shifts_buffer()
             && list.first_use(buffer.as_raw() as usize)
@@ -4361,6 +4533,10 @@ impl State {
     /// title writes recorded later in the same list are not seen.
     fn heap_buffers(&mut self, list: &HostList) -> Option<u64> {
         let _zone = larp_tracy::zone_fine!("draw: heap buffer views pass");
+        let key = match self.heap_table(0, list) {
+            Ok(gpu) => return Some(gpu),
+            Err(key) => key,
+        };
         let heap = self
             .heaps
             .iter()
@@ -4369,19 +4545,14 @@ impl State {
             .find(|h| !h.samplers())?;
         let host = heap.host()?;
         let gpu = host.strides_gpu()?;
-        let asked = (list.id(), gpu);
-        if self.heap_tables[0] == asked {
-            return Some(gpu);
-        }
-        self.heap_tables[0] = asked;
+        self.heap_tables[0] = (key, gpu);
         // The sweep is once per list, but every bound table must live until
         // execution, including a second heap bound after the first sweep.
         if let Some(buffer) = host.strides_buffer() {
             list.keep(buffer);
         }
-        // One key per list, as textures have: no title resource is there.
-        const ONCE: usize = usize::MAX - 0x5e;
-        if !list.first_use(ONCE) {
+        // One key per heap table, as textures have: no title resource is there.
+        if !list.first_use(gpu as usize | 1) {
             return Some(gpu);
         }
         // The pass itself once per frame: per list it ran up to 51 times a
@@ -8713,6 +8884,23 @@ mod tests {
         assert!(!s.dirty_targets);
         assert!(!s.topology_set);
         assert_eq!(s.topology, 0);
+    }
+
+    /// `LARP_FAST_BIND`: the title's root sets mark their slot on their
+    /// bind point; a list's tables given back mark every root again.
+    #[test]
+    fn fast_bind_marks_the_roots_the_title_sets_and_drops_them_with_the_list() {
+        let mut s = State::default();
+        s.dirty_roots = [0; 2];
+        s.set_view(false, 3, 0x1000, 0);
+        s.set_view(true, 1, 0x2000, 0);
+        s.set_constants(true, 70, &[1], 0);
+        assert_eq!(s.dirty_roots, [1 << 3, 1 << 1]);
+        s.cached_uavs[1].push(CachedUav { slot: 2, param: 0, shadow: None });
+        s.tables_done();
+        assert_eq!(s.dirty_roots, [!0; 2]);
+        assert_eq!(s.last_bind_pso, [0; 2]);
+        assert!(s.cached_uavs[1].is_empty());
     }
 }
 

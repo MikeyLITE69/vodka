@@ -2040,6 +2040,7 @@ pub(crate) fn let_go_idle() {
         // Held from the look to the removal: `loose` hands a copy out
         // under the same lock, so none is handed out in between.
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
         if map.is_empty() {
             return;
         }
@@ -3994,6 +3995,17 @@ fn buffers_mut() -> std::sync::RwLockWriteGuard<'static, Buffers> {
 /// ([`buffers_mut`]).
 static OPENED: AtomicU64 = AtomicU64::new(0);
 
+/// How often a window of loose memory was opened or closed ([`LOOSE`]).
+static LOOSE_CHANGED: AtomicU64 = AtomicU64::new(0);
+
+/// A count that moves whenever the copy a find gives for an address may have
+/// changed: a change of the table of title buffers or a window of loose
+/// memory opened or closed. While it stands, an ask answered before is
+/// answered the same (the root views' fast bind, `LARP_FAST_BIND`).
+pub(crate) fn answers() -> u64 {
+    OPENED.load(Ordering::SeqCst).wrapping_add(LOOSE_CHANGED.load(Ordering::SeqCst))
+}
+
 /// An answer of [`lookup`] a thread keeps: while the table is as it was
 /// (`opened`), every ask `[address, end)` with `from <= address < until` and
 /// `end <= self.end` finds the same buffer, whose copy is `copy`, the fed
@@ -4243,6 +4255,7 @@ fn insert(resource: usize, start: u64, len: u64, class: Registered) {
         // (issue #266). Held copies age out through `let_go_idle`.
         let gone: Vec<Arc<Shadow>> = {
             let mut loose = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+            LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
             let over: Vec<(u64, u64)> = loose
                 .range((start.saturating_sub(WINDOW), 0)..(end, 0))
                 .filter(|(k, s)| k.0 + k.1 > start && s.window && !s.owned)
@@ -5800,6 +5813,7 @@ pub(crate) fn place_move(copy: &Arc<Shadow>, bytes: u64, frame: u64) -> bool {
     let replacement = Arc::new(replacement);
     let old = if copy.window {
         let mut map = LOOSE.lock().unwrap_or_else(|e| e.into_inner());
+        LOOSE_CHANGED.fetch_add(1, Ordering::SeqCst);
         let Some(entry) = map.get_mut(&(start, len)).filter(|s| Arc::ptr_eq(s, copy)) else {
             return false;
         };

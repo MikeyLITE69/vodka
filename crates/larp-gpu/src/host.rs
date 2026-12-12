@@ -14421,6 +14421,12 @@ impl Meter {
             #[cfg(feature = "diagnostics")]
             crate::tableslots::line(frames);
         }
+        {
+            let [hit, miss] = [0, 1].map(|i| crate::draw::HEAP_TABLE_LOOKS[i].swap(0, Ordering::Relaxed) as f64 / frames);
+            if hit + miss > 0.0 {
+                tracing::info!("view heap tables a frame: {hit:.0} taken from the draw before, {miss:.0} looked up");
+            }
+        }
         // Passes over the heap's buffer views for shaders that pick them by index.
         let picked = crate::draw::HEAP_BUFFER_PASSES.swap(0, Ordering::Relaxed) as f64 / frames;
         let picked_ms =
